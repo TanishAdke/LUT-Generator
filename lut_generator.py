@@ -29,18 +29,13 @@ def extract_palette(image, num_colors=5):
     colors = centers[sorted_indices]
     return colors.astype(int)
 
-def generate_lut(image_path, output_path, size=33):
-    """
-    Generate a 3D LUT (.cube) using Luminance-Based Split Toning.
-    This preserves the specific tints in shadows, midtones, and highlights.
-    """
+def get_color_transfer_params(image_path):
     img = cv2.imread(image_path)
     if img is None:
-        raise ValueError(f"Could not read image at {image_path}")
+        raise ValueError(f"Could not read reference image at {image_path}")
     img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     img_lab = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB)
     
-    # 1. Extract Luminance Zones from Reference
     L = img_lab[:, :, 0]
     A = img_lab[:, :, 1]
     B = img_lab[:, :, 2]
@@ -49,30 +44,34 @@ def generate_lut(image_path, output_path, size=33):
     midtone_mask = (L >= 33) & (L < 66)
     highlight_mask = L >= 66
     
-    # Default to neutral if a zone is empty
     def get_mean_ab(mask):
         if np.any(mask):
             return np.mean(A[mask]), np.mean(B[mask])
-        return 0.0, 0.0 # Neutral a, b
+        return 0.0, 0.0
         
     s_a, s_b = get_mean_ab(shadow_mask)
     m_a, m_b = get_mean_ab(midtone_mask)
     h_a, h_b = get_mean_ab(highlight_mask)
     
-    # Contrast mapping for L channel (Reinhard on L only)
     ref_l_mean = np.mean(L)
     ref_l_std = np.std(L)
+    ref_a_std = np.std(A)
+    ref_b_std = np.std(B)
     
-    # 2. Generate Identity LUT
-    r = np.linspace(0, 1, size)
-    g = np.linspace(0, 1, size)
-    b = np.linspace(0, 1, size)
-    R, G, B_cube = np.meshgrid(r, g, b, indexing='ij')
-    identity_lut = np.stack([R, G, B_cube], axis=-1).astype(np.float32)
-    identity_flat = identity_lut.reshape(-1, 1, 3)
-    
-    # Convert to LAB
-    src_lab = cv2.cvtColor(identity_flat, cv2.COLOR_RGB2LAB)
+    return {
+        's_a': s_a, 's_b': s_b,
+        'm_a': m_a, 'm_b': m_b,
+        'h_a': h_a, 'h_b': h_b,
+        'l_mean': ref_l_mean, 'l_std': ref_l_std,
+        'a_std': ref_a_std, 'b_std': ref_b_std
+    }
+
+def smoothstep(edge0, edge1, x):
+    x = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return x * x * (3 - 2 * x)
+
+def apply_color_math(src_flat_rgb, params):
+    src_lab = cv2.cvtColor(src_flat_rgb, cv2.COLOR_RGB2LAB)
     src_l = src_lab[:, 0, 0]
     src_a = src_lab[:, 0, 1]
     src_b = src_lab[:, 0, 2]
@@ -81,35 +80,51 @@ def generate_lut(image_path, output_path, size=33):
     src_l_std = np.std(src_l)
     if src_l_std == 0: src_l_std = 1.0
     
-    # 3. Apply L contrast mapping (S-Curve approximation)
-    # We blend this so it's not too aggressive on exposure
-    target_l = ((src_l - src_l_mean) * (ref_l_std / src_l_std)) + ref_l_mean
-    out_l = src_l * 0.4 + target_l * 0.6 # 60% contrast matching
+    src_a_std = np.std(src_a)
+    if src_a_std == 0: src_a_std = 1.0
+    
+    src_b_std = np.std(src_b)
+    if src_b_std == 0: src_b_std = 1.0
+    
+    # Contrast mapping (reduced to 30% to prevent blowouts)
+    target_l = ((src_l - src_l_mean) * (params['l_std'] / src_l_std)) + params['l_mean']
+    out_l = src_l * 0.7 + target_l * 0.3
     out_l = np.clip(out_l, 0, 100)
     
-    # 4. Apply Split Toning to A and B channels
-    def smoothstep(edge0, edge1, x):
-        x = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
-        return x * x * (3 - 2 * x)
-        
-    # Weights based on luminance (0 to 100)
+    # Split Toning
     w_shadow = 1.0 - smoothstep(0, 50, src_l)
     w_highlight = smoothstep(50, 100, src_l)
     w_midtone = 1.0 - w_shadow - w_highlight
     
-    target_a = (w_shadow * s_a) + (w_midtone * m_a) + (w_highlight * h_a)
-    target_b = (w_shadow * s_b) + (w_midtone * m_b) + (w_highlight * h_b)
+    tint_a = (w_shadow * params['s_a']) + (w_midtone * params['m_a']) + (w_highlight * params['h_a'])
+    tint_b = (w_shadow * params['s_b']) + (w_midtone * params['m_b']) + (w_highlight * params['h_b'])
     
-    # Blend original colors with cinematic tint (80% tint intensity)
-    intensity = 0.8
-    out_a = src_a * (1 - intensity) + target_a * intensity
-    out_b = src_b * (1 - intensity) + target_b * intensity
+    # Scale variance to match reference vibrance (blended 50% for safety)
+    target_a_var = (src_a * (params['a_std'] / src_a_std))
+    target_b_var = (src_b * (params['b_std'] / src_b_std))
     
-    # Merge and convert back to RGB
+    # Additive Tinting: Preserve variance, offset by the tint
+    intensity = 0.75
+    out_a = (src_a * 0.5 + target_a_var * 0.5) + (tint_a * intensity)
+    out_b = (src_b * 0.5 + target_b_var * 0.5) + (tint_b * intensity)
+    
     out_lab = np.stack([out_l, out_a, out_b], axis=-1).reshape(-1, 1, 3).astype(np.float32)
     out_rgb_flat = cv2.cvtColor(out_lab, cv2.COLOR_LAB2RGB)
     out_rgb_flat = np.clip(out_rgb_flat, 0, 1)
     
+    return out_rgb_flat
+
+def generate_lut(image_path, output_path, size=33):
+    params = get_color_transfer_params(image_path)
+    
+    r = np.linspace(0, 1, size)
+    g = np.linspace(0, 1, size)
+    b = np.linspace(0, 1, size)
+    R, G, B_cube = np.meshgrid(r, g, b, indexing='ij')
+    identity_lut = np.stack([R, G, B_cube], axis=-1).astype(np.float32)
+    identity_flat = identity_lut.reshape(-1, 1, 3)
+    
+    out_rgb_flat = apply_color_math(identity_flat, params)
     out_cube = out_rgb_flat.reshape(size, size, size, 3)
     
     with open(output_path, 'w') as f:
@@ -122,3 +137,23 @@ def generate_lut(image_path, output_path, size=33):
                 for r_i in range(size):
                     r_val, g_val, b_val = out_cube[r_i, g_i, b_i]
                     f.write(f"{r_val:.6f} {g_val:.6f} {b_val:.6f}\n")
+
+def preview_lut(reference_path, trial_path):
+    """
+    Returns a graded numpy array of the trial image in RGB format (0-255 uint8).
+    """
+    params = get_color_transfer_params(reference_path)
+    
+    trial_img = cv2.imread(trial_path)
+    if trial_img is None:
+        raise ValueError(f"Could not read trial image at {trial_path}")
+        
+    trial_rgb = cv2.cvtColor(trial_img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    h, w, c = trial_rgb.shape
+    trial_flat = trial_rgb.reshape(-1, 1, 3)
+    
+    out_flat = apply_color_math(trial_flat, params)
+    out_rgb = out_flat.reshape(h, w, 3)
+    
+    return (out_rgb * 255).astype(np.uint8)
+
